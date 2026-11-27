@@ -16,7 +16,7 @@ module.exports = [
     type: 'section',
     items: [
       { type: 'heading', defaultValue: 'Rows' },
-      { type: 'text', defaultValue: 'The middle row is always the time, and the half-hidden top and bottom rows are random digits. Choose what the rows either side of the time show. Battery digits are green, or red at 30% and below.' },
+      { type: 'text', defaultValue: 'The middle row is always the time, and the half-hidden top and bottom rows are random digits. Choose what the rows either side of the time show. Battery digits are pale yellow, or orange at 30% and below.' },
       { type: 'select', messageKey: 'ROW_2', label: 'Above the time', defaultValue: '1', options: ROW_OPTIONS },
       { type: 'select', messageKey: 'ROW_4', label: 'Below the time', defaultValue: '8', options: ROW_OPTIONS }
     ]

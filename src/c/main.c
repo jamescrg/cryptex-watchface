@@ -8,7 +8,7 @@
 #define COLS 4
 #define TIME_ROW 2
 #define BT_ROW 1     // reads NOBT while the phone is out of reach
-#define BATTERY_LOW 30   // battery digits turn red at or below this percentage
+#define BATTERY_LOW 30   // battery digits turn orange at or below this percentage
 
 enum {
   ROW_RANDOM, ROW_DAY, ROW_DATE, ROW_TEMP, ROW_STEPS, ROW_BATTERY, ROW_BLANK, ROW_YEAR, ROW_BATTERY_TEMP,
@@ -30,10 +30,10 @@ typedef struct {
 // Each column is a ring of glyphs that spins as one piece, neighbouring rings in opposite
 // directions. A ring always turns at least one full screen of rows so every glyph on show
 // travels smoothly off and its replacement travels smoothly on.
-#define SPIN_MS 650           // a ring turning to show a change
-#define LAUNCH_SPIN_MS 900    // the first ring on launch; each ring to its right takes longer
-#define LAUNCH_EXTRA_MS 170
-#define STAGGER_MS 80         // each ring starts a little after the one to its left
+#define SPIN_MS 900           // a ring turning to show a change
+#define LAUNCH_SPIN_MS 1250   // the first ring on launch; each ring to its right takes longer
+#define LAUNCH_EXTRA_MS 230
+#define STAGGER_MS 110        // each ring starts a little after the one to its left
 #define MAX_FILLER 6          // extra random glyphs a ring can pass through on launch
 #define STRIP_MAX (ROWS + MAX_FILLER + ROWS)
 #define FRAME_MS 33            // redraw interval while digits are rolling
@@ -225,10 +225,10 @@ static void build_row(char *row, int r, const struct tm *t) {
       else snprintf(text, sizeof(text), "%d", steps);
       break;
     }
-    case ROW_BATTERY:   // 0085, in green or red
+    case ROW_BATTERY:   // 0085, in pale yellow or orange
       snprintf(text, sizeof(text), "%04d", s_battery.charge_percent);
       break;
-    case ROW_BATTERY_TEMP: {   // 8541: battery (green or red) then temperature, two columns each
+    case ROW_BATTERY_TEMP: {   // 8541: battery (pale yellow or orange) then temperature, two columns each
       int pct = s_battery.charge_percent > 99 ? 99 : s_battery.charge_percent;
       int temp = s_temp > 99 ? 99 : s_temp < -9 ? -9 : s_temp;
       if (s_temp_stamp) snprintf(text, sizeof(text), "%02d%02d", pct, temp);
@@ -374,9 +374,9 @@ static GColor cell_ink(int r, int c, GColor accent) {
   }
   if (phone_lost_row(r)) return PBL_IF_COLOR_ELSE(GColorSunsetOrange, GColorWhite);
   if (r == 0 || r == ROWS - 1) return PBL_IF_COLOR_ELSE(GColorDarkGray, GColorWhite);
-  // battery digits are green, or red once the charge is low
+  // battery digits are pale yellow, or orange once the charge is low
   if (battery_cell(row_kind(r), c)) {
-    return PBL_IF_COLOR_ELSE(s_battery.charge_percent > BATTERY_LOW ? GColorGreen : GColorRed, GColorWhite);
+    return PBL_IF_COLOR_ELSE(s_battery.charge_percent > BATTERY_LOW ? GColorPastelYellow : GColorOrange, GColorWhite);
   }
   return GColorWhite;
 }

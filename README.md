@@ -9,7 +9,7 @@ are random digits. Each column spins like a ring, neighbouring columns in opposi
   grey random digits hanging off the screen.
 - **Rows:** the rows above and below the time can each be weekday and day (`FR27`), date
   (`11/27`), year, battery and temperature together (`8541`), temperature, battery, steps,
-  random digits or blank. Battery digits are green, or red at 30% and below (white on
+  random digits or blank. Battery digits are pale yellow, or orange at 30% and below (white on
   black-and-white watches).
 - **Look:** the time row can be left plain or marked with a solid bar or an outline in a colour
   of your choice. The spinning animation can be switched off.
