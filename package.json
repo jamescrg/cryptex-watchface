@@ -1,0 +1,50 @@
+{
+  "name": "cryptex",
+  "author": "james",
+  "version": "1.0.0",
+  "keywords": [
+    "pebble-app"
+  ],
+  "private": true,
+  "pebble": {
+    "displayName": "Cryptex",
+    "uuid": "8462047a-174a-464b-8286-27e2783206f5",
+    "sdkVersion": "3",
+    "enableMultiJS": true,
+    "targetPlatforms": [
+      "aplite",
+      "basalt",
+      "chalk",
+      "diorite",
+      "emery",
+      "flint",
+      "gabbro"
+    ],
+    "watchapp": {
+      "watchface": true
+    },
+    "capabilities": [
+      "location",
+      "configurable",
+      "health"
+    ],
+    "messageKeys": [
+      "TEMPERATURE",
+      "REQUEST",
+      "UNITS",
+      "ROW_2",
+      "ROW_4",
+      "STYLE",
+      "ANIMATE",
+      "DAY_FIRST",
+      "BT_ALERT",
+      "ACCENT"
+    ],
+    "resources": {
+      "media": []
+    }
+  },
+  "dependencies": {
+    "@rebble/clay": "^1.1.0"
+  }
+}
