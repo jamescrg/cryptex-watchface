@@ -32,9 +32,9 @@ typedef struct {
 // A ring always turns at least one full screen of rows so every glyph on show travels
 // smoothly off and its replacement travels smoothly on.
 #define STEPS_PER_ROW 4       // a ring moves in jumps of a quarter of a row, not a smooth glide
-#define STEP_MS 20            // time per jump: a ring turns one row every 80 ms, at constant speed
-#define MIN_FILLER 3          // random glyphs a ring passes through between the old ones and the new:
-#define MAX_FILLER 9          // at least this many, at most this many
+#define STEP_MS 30            // time per jump: a ring turns one row every 120 ms, at constant speed
+#define MIN_FILLER 0          // random glyphs a ring passes through between the old ones and the new:
+#define MAX_FILLER 4          // at least this many, at most this many
 #define STRIP_MAX (ROWS + MAX_FILLER + ROWS)
 #define FRAME_MS 30           // redraw interval while rings are spinning; a slow frame just jumps further
 
@@ -313,7 +313,7 @@ static void refresh(bool launch) {
   // Each turning ring gets a random direction and a different distance, so that they start
   // together but stop apart. When several turn, make sure they don't all go the same way.
   int32_t now = now_ms();
-  int span = MAX_FILLER - MIN_FILLER + 1;   // 7, so stepping by 2 gives each ring a different distance
+  int span = MAX_FILLER - MIN_FILLER + 1;   // 5, so stepping by 2 gives each ring a different distance
   int extra = rand() % span, first_down = -1, nth = 0;
   for (int c = 0; c < COLS; c++) {
     if (!turns[c]) continue;
