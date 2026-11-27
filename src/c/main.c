@@ -30,6 +30,7 @@ typedef struct {
 #define ROLL_MS 450           // how long one digit takes to roll into place
 #define STAGGER_COL_MS 70     // each column starts a little after the one to its left
 #define STAGGER_ROW_MS 110    // on launch, each row starts after the one above
+#define FRAME_MS 33            // redraw interval while digits are rolling
 
 #define WEATHER_INTERVAL_MIN 30
 #define WEATHER_RETRY_MIN 5
@@ -43,9 +44,10 @@ static Settings s_settings;
 static char s_cur[ROWS][COLS];      // what each cell shows (or is rolling towards)
 static char s_old[ROWS][COLS];      // what it showed before the current roll
 static char s_random[ROWS][COLS];   // digits for the random rows
-static uint16_t s_delay[ROWS][COLS];
-static Animation *s_anim;
-static int s_elapsed, s_total;
+static int32_t s_start[ROWS][COLS];  // when each rolling cell starts (or started) to move, in ms
+static AppTimer *s_frame_timer;      // runs while any cell is rolling
+static time_t s_epoch;               // launch time, so millisecond clocks fit in 32 bits
+static int s_rolled_minute = -1;     // minute of the hour the random rows were last re-rolled in
 
 static bool s_connected;
 static BatteryChargeState s_battery;
@@ -238,64 +240,64 @@ static void build_row(char *row, int r, const struct tm *t) {
 
 // --------------------------------------------------------------- animation --
 
-static void anim_update(Animation *anim, const AnimationProgress progress) {
-  s_elapsed = (int)(progress * s_total / ANIMATION_NORMALIZED_MAX);
-  layer_mark_dirty(s_canvas);
-}
+// Each cell rolls on its own clock: a cell is rolling while s_old differs from s_cur, from
+// s_start for ROLL_MS. That way an update to one cell never disturbs the others mid-roll.
 
-static void anim_stopped(Animation *anim, bool finished, void *context) {
-  memcpy(s_old, s_cur, sizeof(s_old));   // every reel is now at rest
-  s_anim = NULL;
-  if (s_canvas) layer_mark_dirty(s_canvas);
-}
-
-static const AnimationImplementation s_anim_impl = { .update = anim_update };
-
-// Works out what every cell should show now and rolls the ones that changed.
-static void refresh(bool launch) {
-  time_t now = time(NULL);
-  struct tm *t = localtime(&now);
-  char next[ROWS][COLS];
-  for (int r = 0; r < ROWS; r++) build_row(next[r], r, t);
-
-  if (s_anim) animation_unschedule(s_anim);   // snaps any roll in progress to its end
-
-  bool changed = false;
-  int last = 0;
-  for (int r = 0; r < ROWS; r++) {
-    for (int c = 0; c < COLS; c++) {
-      if (next[r][c] == s_cur[r][c]) continue;
-      changed = true;
-      int delay = c * STAGGER_COL_MS + (launch ? r * STAGGER_ROW_MS : 0);
-      s_delay[r][c] = delay;
-      if (delay > last) last = delay;
-    }
-  }
-  memcpy(s_cur, next, sizeof(s_cur));
-  layer_mark_dirty(s_canvas);
-  if (!changed) return;
-  if (!s_settings.animate) {
-    memcpy(s_old, s_cur, sizeof(s_old));
-    return;
-  }
-
-  s_total = last + ROLL_MS;
-  s_elapsed = 0;
-  s_anim = animation_create();
-  animation_set_duration(s_anim, s_total);
-  animation_set_curve(s_anim, AnimationCurveLinear);
-  animation_set_implementation(s_anim, &s_anim_impl);
-  animation_set_handlers(s_anim, (AnimationHandlers){ .stopped = anim_stopped }, NULL);
-  animation_schedule(s_anim);
+static int32_t now_ms(void) {
+  time_t seconds;
+  uint16_t ms;
+  time_ms(&seconds, &ms);
+  return (int32_t)(seconds - s_epoch) * 1000 + ms;
 }
 
 // How far a cell has rolled, 0..1000, eased so it slows into place.
-static int roll_progress(int r, int c) {
-  if (!s_anim) return 1000;
-  int p = (s_elapsed - s_delay[r][c]) * 1000 / ROLL_MS;
+static int roll_progress(int r, int c, int32_t now) {
+  if (s_old[r][c] == s_cur[r][c]) return 1000;
+  int p = (now - s_start[r][c]) * 1000 / ROLL_MS;
   if (p <= 0) return 0;
   if (p >= 1000) return 1000;
   return 1000 - (1000 - p) * (1000 - p) / 1000;
+}
+
+// Redraws while anything is rolling, and brings each cell to rest when its roll is over.
+static void frame_tick(void *context) {
+  s_frame_timer = NULL;
+  int32_t now = now_ms();
+  bool rolling = false;
+  for (int r = 0; r < ROWS; r++) {
+    for (int c = 0; c < COLS; c++) {
+      if (s_old[r][c] == s_cur[r][c]) continue;
+      if (now - s_start[r][c] >= ROLL_MS) s_old[r][c] = s_cur[r][c];
+      else rolling = true;
+    }
+  }
+  if (s_canvas) layer_mark_dirty(s_canvas);
+  if (rolling) s_frame_timer = app_timer_register(FRAME_MS, frame_tick, NULL);
+}
+
+// Works out what every cell should show now and rolls the ones that changed.
+static void refresh(bool launch) {
+  time_t t_now = time(NULL);
+  struct tm *t = localtime(&t_now);
+  char next[ROWS][COLS];
+  for (int r = 0; r < ROWS; r++) build_row(next[r], r, t);
+
+  int32_t now = now_ms();
+  bool changed = false;
+  for (int r = 0; r < ROWS; r++) {
+    for (int c = 0; c < COLS; c++) {
+      if (next[r][c] == s_cur[r][c]) continue;   // including cells still rolling towards it
+      changed = true;
+      s_old[r][c] = s_cur[r][c];                 // a cell caught mid-roll restarts from its target
+      s_cur[r][c] = next[r][c];
+      s_start[r][c] = now + c * STAGGER_COL_MS + (launch ? r * STAGGER_ROW_MS : 0);
+      if (!s_settings.animate) s_old[r][c] = s_cur[r][c];
+    }
+  }
+  layer_mark_dirty(s_canvas);
+  if (changed && s_settings.animate && !s_frame_timer) {
+    s_frame_timer = app_timer_register(FRAME_MS, frame_tick, NULL);
+  }
 }
 
 // ------------------------------------------------------------------ canvas --
@@ -354,6 +356,7 @@ static void canvas_update(Layer *layer, GContext *ctx) {
   GColor accent = PBL_IF_COLOR_ELSE((GColor){ .argb = s_settings.accent }, GColorWhite);
   bool bar = s_settings.style == STYLE_BAR, frame = s_settings.style == STYLE_FRAME;
 
+  int32_t now = now_ms();
   for (int r = 0; r < ROWS; r++) {
     int top = h / 2 - row_h / 2 + (r - TIME_ROW) * row_h;   // the band this row's digits roll within
     int gy = top + (row_h - glyph_h) / 2;
@@ -377,7 +380,7 @@ static void canvas_update(Layer *layer, GContext *ctx) {
       GColor cell_ink = battery_cell(kind, c)
           ? PBL_IF_COLOR_ELSE(s_battery.charge_percent > BATTERY_LOW ? GColorGreen : GColorRed, GColorWhite) : ink;
       graphics_context_set_fill_color(ctx, cell_ink);
-      int p = s_old[r][c] == s_cur[r][c] ? 1000 : roll_progress(r, c);
+      int p = roll_progress(r, c, now);
       if (p >= 1000) {
         draw_glyph(ctx, s_cur[r][c], x, gy, glyph_w, glyph_h, top, top + row_h);
       } else {
@@ -418,7 +421,12 @@ static void request_weather(void) {
 }
 
 static void tick_handler(struct tm *t, TimeUnits changed) {
-  reroll();
+  // The first tick can arrive straight after launch, within the minute already on show;
+  // re-rolling then would cut the launch animation short.
+  if (t->tm_min != s_rolled_minute) {
+    s_rolled_minute = t->tm_min;
+    reroll();
+  }
   if (s_temp_stamp && time(NULL) - s_temp_stamp > WEATHER_STALE_SEC) s_temp_stamp = 0;
   // Refresh on the half hour; if an update was missed, keep asking every few minutes.
   bool overdue = time(NULL) - s_temp_stamp > WEATHER_OVERDUE_SEC;
@@ -492,12 +500,15 @@ static void window_load(Window *window) {
   // Start from blank reels so everything rolls into place.
   memset(s_cur, ' ', sizeof(s_cur));
   memset(s_old, ' ', sizeof(s_old));
+  time_t now = time(NULL);
+  s_rolled_minute = localtime(&now)->tm_min;
   reroll();
   refresh(true);
 }
 
 static void window_unload(Window *window) {
-  animation_unschedule_all();
+  if (s_frame_timer) app_timer_cancel(s_frame_timer);
+  s_frame_timer = NULL;
   layer_destroy(s_canvas);
   s_canvas = NULL;
 }
@@ -518,7 +529,8 @@ static void init(void) {
     s_temp_stamp = persist_read_int(PERSIST_STAMP);
     if (time(NULL) - s_temp_stamp > WEATHER_STALE_SEC) s_temp_stamp = 0;
   }
-  srand(time(NULL));
+  s_epoch = time(NULL);
+  srand(s_epoch);
   s_battery = battery_state_service_peek();
   s_connected = connection_service_peek_pebble_app_connection();
 
