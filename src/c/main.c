@@ -27,12 +27,13 @@ typedef struct {
   uint8_t accent;       // GColor8 argb
 } Settings;
 
-// Each column is a ring of glyphs that spins as one piece, neighbouring rings in opposite
-// directions. A ring always turns at least one full screen of rows so every glyph on show
-// travels smoothly off and its replacement travels smoothly on.
+// Each column is a ring of glyphs that spins as one piece. Rings that turn start together,
+// each in a direction and for a distance picked at random, so they stop one after another.
+// A ring always turns at least one full screen of rows so every glyph on show travels
+// smoothly off and its replacement travels smoothly on.
 #define STEPS_PER_ROW 4       // a ring moves in jumps of a quarter of a row, not a smooth glide
 #define STEP_MS 40            // time per jump: a ring turns one row every 160 ms, at constant speed
-#define MAX_FILLER 3          // extra random glyphs a ring can pass through on launch
+#define MAX_FILLER 4          // extra random glyphs a ring can pass through beyond the full screen
 #define STRIP_MAX (ROWS + MAX_FILLER + ROWS)
 #define FRAME_MS STEP_MS      // redraw interval while rings are spinning
 
@@ -50,6 +51,7 @@ static char s_cur[ROWS][COLS];      // what each cell shows once its ring is at 
 // A ring in motion: the glyphs passing the window, top to bottom, and how far it has to turn.
 typedef struct {
   bool spinning;
+  bool down;            // which way it is turning
   char strip[STRIP_MAX];
   uint8_t len;          // glyphs in the strip; the ring turns (len - ROWS) rows
   int32_t start;        // ms
@@ -251,11 +253,6 @@ static int32_t now_ms(void) {
   return (int32_t)(seconds - s_epoch) * 1000 + ms;
 }
 
-// Even columns turn downwards, odd columns upwards.
-static bool turns_down(int c) {
-  return c % 2 == 0;
-}
-
 // How many jumps a ring has made so far, out of the (len - ROWS) * STEPS_PER_ROW it will make.
 static int spin_steps(const Ring *ring, int32_t now) {
   int total = (ring->len - ROWS) * STEPS_PER_ROW;
@@ -279,19 +276,20 @@ static void frame_tick(void *context) {
 }
 
 // Sets ring c spinning from what it shows now to `next`, passing `filler` random glyphs on the way.
-static void spin(int c, const char *next, int filler, int32_t start) {
+static void spin(int c, const char *next, bool down, int filler, int32_t start) {
   Ring *ring = &s_rings[c];
   char from[ROWS];
   for (int r = 0; r < ROWS; r++) from[r] = s_cur[r][c];   // a ring caught mid-turn restarts from its target
   // Top to bottom the strip is what comes into view first ... last. Turning downwards the new
   // glyphs arrive from above, so they sit at the top; turning upwards they sit at the bottom.
-  const char *first = turns_down(c) ? next : from, *last = turns_down(c) ? from : next;
+  const char *first = down ? next : from, *last = down ? from : next;
   int n = 0;
   for (int r = 0; r < ROWS; r++) ring->strip[n++] = first[r];
   for (int i = 0; i < filler; i++) ring->strip[n++] = '0' + rand() % 10;
   for (int r = 0; r < ROWS; r++) ring->strip[n++] = last[r];
   ring->len = n;
   ring->start = start;
+  ring->down = down;
   ring->spinning = true;
 }
 
@@ -302,20 +300,35 @@ static void refresh(bool launch) {
   char next[ROWS][COLS];
   for (int r = 0; r < ROWS; r++) build_row(next[r], r, t);
 
-  int32_t now = now_ms();
+  // Which rings have something new to show.
+  bool turns[COLS];
   int turning = 0;
   for (int c = 0; c < COLS; c++) {
-    bool changed = launch;
-    for (int r = 0; r < ROWS; r++) changed |= next[r][c] != s_cur[r][c];
-    if (!changed) continue;
+    turns[c] = launch;
+    for (int r = 0; r < ROWS; r++) turns[c] |= next[r][c] != s_cur[r][c];
+    if (turns[c]) turning++;
+  }
+
+  // Each turning ring gets a random direction and a different distance, so that they start
+  // together but stop apart. When several turn, make sure they don't all go the same way.
+  int32_t now = now_ms();
+  int extra = rand() % (MAX_FILLER + 1), first_down = -1, nth = 0;
+  for (int c = 0; c < COLS; c++) {
+    if (!turns[c]) continue;
+    bool down = rand() % 2;
+    if (nth == 0) first_down = down;
+    else if (nth == turning - 1 && turning > 1) {
+      bool mixed = false;
+      for (int k = 0; k < c; k++) mixed |= turns[k] && s_rings[k].down != first_down;
+      if (!mixed) down = !first_down;
+    }
     // a ring that turns brings fresh random digits round with it
     char column[ROWS];
     for (int r = 0; r < ROWS; r++) column[r] = random_cell(r) ? '0' + rand() % 10 : next[r][c];
-    // All rings start together. On launch each turns a different distance, so they stop one
-    // after another.
-    if (s_settings.animate) spin(c, column, launch ? (c * 3 + 1) % (MAX_FILLER + 1) : 0, now);
+    if (s_settings.animate) spin(c, column, down, (extra + nth * 3) % (MAX_FILLER + 1), now);
+    else s_rings[c].down = down;
     for (int r = 0; r < ROWS; r++) s_cur[r][c] = column[r];
-    turning++;
+    nth++;
   }
   layer_mark_dirty(s_canvas);
   if (turning && s_settings.animate && !s_frame_timer) {
@@ -370,7 +383,7 @@ static GColor cell_ink(int r, int c, GColor accent) {
   if (r == 0 || r == ROWS - 1) return PBL_IF_COLOR_ELSE(GColorDarkGray, GColorWhite);
   // battery digits are yellow, or orange once the charge is low
   if (battery_cell(row_kind(r), c)) {
-    return PBL_IF_COLOR_ELSE(s_battery.charge_percent > BATTERY_LOW ? GColorYellow : GColorOrange, GColorWhite);
+    return PBL_IF_COLOR_ELSE(s_battery.charge_percent > BATTERY_LOW ? GColorIcterine : GColorOrange, GColorWhite);
   }
   return GColorWhite;
 }
@@ -416,7 +429,7 @@ static void canvas_update(Layer *layer, GContext *ctx) {
       int moved = spin_steps(ring, now) * row_h / STEPS_PER_ROW;
       // Turning down, the strip starts with its tail in the window and slides down until its
       // head is; turning up, the reverse.
-      strip_top = turns_down(c) ? y0 - travel + moved : y0 - moved;
+      strip_top = ring->down ? y0 - travel + moved : y0 - moved;
     } else {
       for (int r = 0; r < ROWS; r++) resting[r] = s_cur[r][c];
     }
