@@ -23,3 +23,9 @@ are random digits. Digits roll into place when they change.
     pebble build
     pebble install --emulator emery        # Time 2 emulator
     pebble install --adb <device-serial>   # watch, through a USB-connected Android phone
+
+## Credits
+
+The design follows [Slides of Time](https://apps.repebble.com/slides-of-time_555283c7efff0cc8e50000b0)
+by Morris, itself based on the Enigma watchface by Alex Kirov and Neal Patel shown during the
+Pebble Time Kickstarter. The code and glyphs here are written from scratch.
