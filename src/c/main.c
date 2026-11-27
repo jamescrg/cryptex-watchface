@@ -32,8 +32,9 @@ typedef struct {
 // A ring always turns at least one full screen of rows so every glyph on show travels
 // smoothly off and its replacement travels smoothly on.
 #define STEPS_PER_ROW 4       // a ring moves in jumps of a quarter of a row, not a smooth glide
-#define STEP_MS 40            // time per jump: a ring turns one row every 160 ms, at constant speed
-#define MAX_FILLER 4          // extra random glyphs a ring can pass through beyond the full screen
+#define STEP_MS 30            // time per jump: a ring turns one row every 120 ms, at constant speed
+#define MIN_FILLER 3          // random glyphs a ring passes through between the old ones and the new:
+#define MAX_FILLER 9          // at least this many, at most this many
 #define STRIP_MAX (ROWS + MAX_FILLER + ROWS)
 #define FRAME_MS STEP_MS      // redraw interval while rings are spinning
 
@@ -312,7 +313,8 @@ static void refresh(bool launch) {
   // Each turning ring gets a random direction and a different distance, so that they start
   // together but stop apart. When several turn, make sure they don't all go the same way.
   int32_t now = now_ms();
-  int extra = rand() % (MAX_FILLER + 1), first_down = -1, nth = 0;
+  int span = MAX_FILLER - MIN_FILLER + 1;   // 7, so stepping by 2 gives each ring a different distance
+  int extra = rand() % span, first_down = -1, nth = 0;
   for (int c = 0; c < COLS; c++) {
     if (!turns[c]) continue;
     bool down = rand() % 2;
@@ -325,7 +327,7 @@ static void refresh(bool launch) {
     // a ring that turns brings fresh random digits round with it
     char column[ROWS];
     for (int r = 0; r < ROWS; r++) column[r] = random_cell(r) ? '0' + rand() % 10 : next[r][c];
-    if (s_settings.animate) spin(c, column, down, (extra + nth * 3) % (MAX_FILLER + 1), now);
+    if (s_settings.animate) spin(c, column, down, MIN_FILLER + (extra + nth * 2) % span, now);
     else s_rings[c].down = down;
     for (int r = 0; r < ROWS; r++) s_cur[r][c] = column[r];
     nth++;
