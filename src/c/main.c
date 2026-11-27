@@ -32,11 +32,11 @@ typedef struct {
 // A ring always turns at least one full screen of rows so every glyph on show travels
 // smoothly off and its replacement travels smoothly on.
 #define STEPS_PER_ROW 4       // a ring moves in jumps of a quarter of a row, not a smooth glide
-#define STEP_MS 30            // time per jump: a ring turns one row every 120 ms, at constant speed
+#define STEP_MS 20            // time per jump: a ring turns one row every 80 ms, at constant speed
 #define MIN_FILLER 3          // random glyphs a ring passes through between the old ones and the new:
 #define MAX_FILLER 9          // at least this many, at most this many
 #define STRIP_MAX (ROWS + MAX_FILLER + ROWS)
-#define FRAME_MS STEP_MS      // redraw interval while rings are spinning
+#define FRAME_MS 30           // redraw interval while rings are spinning; a slow frame just jumps further
 
 #define WEATHER_INTERVAL_MIN 30
 #define WEATHER_RETRY_MIN 5
