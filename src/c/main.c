@@ -30,13 +30,11 @@ typedef struct {
 // Each column is a ring of glyphs that spins as one piece, neighbouring rings in opposite
 // directions. A ring always turns at least one full screen of rows so every glyph on show
 // travels smoothly off and its replacement travels smoothly on.
-#define SPIN_MS 900           // a ring turning to show a change
-#define LAUNCH_SPIN_MS 1250   // the first ring on launch; each ring to its right takes longer
-#define LAUNCH_EXTRA_MS 230
-#define STAGGER_MS 110        // each ring starts a little after the one to its left
-#define MAX_FILLER 6          // extra random glyphs a ring can pass through on launch
+#define STEPS_PER_ROW 4       // a ring moves in jumps of a quarter of a row, not a smooth glide
+#define STEP_MS 40            // time per jump: a ring turns one row every 160 ms, at constant speed
+#define MAX_FILLER 3          // extra random glyphs a ring can pass through on launch
 #define STRIP_MAX (ROWS + MAX_FILLER + ROWS)
-#define FRAME_MS 33            // redraw interval while digits are rolling
+#define FRAME_MS STEP_MS      // redraw interval while rings are spinning
 
 #define WEATHER_INTERVAL_MIN 30
 #define WEATHER_RETRY_MIN 5
@@ -55,7 +53,6 @@ typedef struct {
   char strip[STRIP_MAX];
   uint8_t len;          // glyphs in the strip; the ring turns (len - ROWS) rows
   int32_t start;        // ms
-  uint16_t duration;    // ms
 } Ring;
 static Ring s_rings[COLS];
 static AppTimer *s_frame_timer;      // runs while any ring is spinning
@@ -225,10 +222,10 @@ static void build_row(char *row, int r, const struct tm *t) {
       else snprintf(text, sizeof(text), "%d", steps);
       break;
     }
-    case ROW_BATTERY:   // 0085, in pale yellow or orange
+    case ROW_BATTERY:   // 0085, in yellow or orange
       snprintf(text, sizeof(text), "%04d", s_battery.charge_percent);
       break;
-    case ROW_BATTERY_TEMP: {   // 8541: battery (pale yellow or orange) then temperature, two columns each
+    case ROW_BATTERY_TEMP: {   // 8541: battery (yellow or orange) then temperature, two columns each
       int pct = s_battery.charge_percent > 99 ? 99 : s_battery.charge_percent;
       int temp = s_temp > 99 ? 99 : s_temp < -9 ? -9 : s_temp;
       if (s_temp_stamp) snprintf(text, sizeof(text), "%02d%02d", pct, temp);
@@ -259,12 +256,11 @@ static bool turns_down(int c) {
   return c % 2 == 0;
 }
 
-// How far a ring has turned, 0..1000, eased so it slows into place.
-static int spin_progress(const Ring *ring, int32_t now) {
-  int p = (now - ring->start) * 1000 / ring->duration;
-  if (p <= 0) return 0;
-  if (p >= 1000) return 1000;
-  return 1000 - (1000 - p) * (1000 - p) / 1000;
+// How many jumps a ring has made so far, out of the (len - ROWS) * STEPS_PER_ROW it will make.
+static int spin_steps(const Ring *ring, int32_t now) {
+  int total = (ring->len - ROWS) * STEPS_PER_ROW;
+  int steps = (now - ring->start) / STEP_MS;
+  return steps < 0 ? 0 : steps > total ? total : steps;
 }
 
 // Redraws while anything is spinning, and brings each ring to rest when its turn is over.
@@ -275,7 +271,7 @@ static void frame_tick(void *context) {
   for (int c = 0; c < COLS; c++) {
     Ring *ring = &s_rings[c];
     if (!ring->spinning) continue;
-    if (now - ring->start >= ring->duration) ring->spinning = false;
+    if (spin_steps(ring, now) >= (ring->len - ROWS) * STEPS_PER_ROW) ring->spinning = false;
     else spinning = true;
   }
   if (s_canvas) layer_mark_dirty(s_canvas);
@@ -283,7 +279,7 @@ static void frame_tick(void *context) {
 }
 
 // Sets ring c spinning from what it shows now to `next`, passing `filler` random glyphs on the way.
-static void spin(int c, const char *next, int filler, int32_t start, int duration) {
+static void spin(int c, const char *next, int filler, int32_t start) {
   Ring *ring = &s_rings[c];
   char from[ROWS];
   for (int r = 0; r < ROWS; r++) from[r] = s_cur[r][c];   // a ring caught mid-turn restarts from its target
@@ -296,7 +292,6 @@ static void spin(int c, const char *next, int filler, int32_t start, int duratio
   for (int r = 0; r < ROWS; r++) ring->strip[n++] = last[r];
   ring->len = n;
   ring->start = start;
-  ring->duration = duration;
   ring->spinning = true;
 }
 
@@ -316,10 +311,9 @@ static void refresh(bool launch) {
     // a ring that turns brings fresh random digits round with it
     char column[ROWS];
     for (int r = 0; r < ROWS; r++) column[r] = random_cell(r) ? '0' + rand() % 10 : next[r][c];
-    if (s_settings.animate) {
-      if (launch) spin(c, column, 2 + (c * 3 + 1) % (MAX_FILLER - 1), now + c * STAGGER_MS, LAUNCH_SPIN_MS + c * LAUNCH_EXTRA_MS);
-      else spin(c, column, 0, now + turning * STAGGER_MS, SPIN_MS);
-    }
+    // All rings start together. On launch each turns a different distance, so they stop one
+    // after another.
+    if (s_settings.animate) spin(c, column, launch ? (c * 3 + 1) % (MAX_FILLER + 1) : 0, now);
     for (int r = 0; r < ROWS; r++) s_cur[r][c] = column[r];
     turning++;
   }
@@ -374,9 +368,9 @@ static GColor cell_ink(int r, int c, GColor accent) {
   }
   if (phone_lost_row(r)) return PBL_IF_COLOR_ELSE(GColorSunsetOrange, GColorWhite);
   if (r == 0 || r == ROWS - 1) return PBL_IF_COLOR_ELSE(GColorDarkGray, GColorWhite);
-  // battery digits are pale yellow, or orange once the charge is low
+  // battery digits are yellow, or orange once the charge is low
   if (battery_cell(row_kind(r), c)) {
-    return PBL_IF_COLOR_ELSE(s_battery.charge_percent > BATTERY_LOW ? GColorPastelYellow : GColorOrange, GColorWhite);
+    return PBL_IF_COLOR_ELSE(s_battery.charge_percent > BATTERY_LOW ? GColorYellow : GColorOrange, GColorWhite);
   }
   return GColorWhite;
 }
@@ -419,7 +413,7 @@ static void canvas_update(Layer *layer, GContext *ctx) {
       strip = ring->strip;
       len = ring->len;
       int travel = (len - ROWS) * row_h;
-      int moved = travel * spin_progress(ring, now) / 1000;
+      int moved = spin_steps(ring, now) * row_h / STEPS_PER_ROW;
       // Turning down, the strip starts with its tail in the window and slides down until its
       // head is; turning up, the reverse.
       strip_top = turns_down(c) ? y0 - travel + moved : y0 - moved;
