@@ -27,9 +27,15 @@ typedef struct {
   uint8_t accent;       // GColor8 argb
 } Settings;
 
-#define ROLL_MS 450           // how long one digit takes to roll into place
-#define STAGGER_COL_MS 70     // each column starts a little after the one to its left
-#define STAGGER_ROW_MS 110    // on launch, each row starts after the one above
+// Each column is a ring of glyphs that spins as one piece, neighbouring rings in opposite
+// directions. A ring always turns at least one full screen of rows so every glyph on show
+// travels smoothly off and its replacement travels smoothly on.
+#define SPIN_MS 650           // a ring turning to show a change
+#define LAUNCH_SPIN_MS 900    // the first ring on launch; each ring to its right takes longer
+#define LAUNCH_EXTRA_MS 170
+#define STAGGER_MS 80         // each ring starts a little after the one to its left
+#define MAX_FILLER 6          // extra random glyphs a ring can pass through on launch
+#define STRIP_MAX (ROWS + MAX_FILLER + ROWS)
 #define FRAME_MS 33            // redraw interval while digits are rolling
 
 #define WEATHER_INTERVAL_MIN 30
@@ -41,13 +47,19 @@ static Window *s_window;
 static Layer *s_canvas;
 static Settings s_settings;
 
-static char s_cur[ROWS][COLS];      // what each cell shows (or is rolling towards)
-static char s_old[ROWS][COLS];      // what it showed before the current roll
-static char s_random[ROWS][COLS];   // digits for the random rows
-static int32_t s_start[ROWS][COLS];  // when each rolling cell starts (or started) to move, in ms
-static AppTimer *s_frame_timer;      // runs while any cell is rolling
+static char s_cur[ROWS][COLS];      // what each cell shows once its ring is at rest
+
+// A ring in motion: the glyphs passing the window, top to bottom, and how far it has to turn.
+typedef struct {
+  bool spinning;
+  char strip[STRIP_MAX];
+  uint8_t len;          // glyphs in the strip; the ring turns (len - ROWS) rows
+  int32_t start;        // ms
+  uint16_t duration;    // ms
+} Ring;
+static Ring s_rings[COLS];
+static AppTimer *s_frame_timer;      // runs while any ring is spinning
 static time_t s_epoch;               // launch time, so millisecond clocks fit in 32 bits
-static int s_rolled_minute = -1;     // minute of the hour the random rows were last re-rolled in
 
 static bool s_connected;
 static BatteryChargeState s_battery;
@@ -161,14 +173,9 @@ static void put(char *row, const char *text) {
   memcpy(row + COLS - len, text, len);
 }
 
-static void reroll(void) {
-  for (int r = 0; r < ROWS; r++) {
-    for (int c = 0; c < COLS; c++) {
-      // always a different digit, so every reel visibly turns
-      int old = s_random[r][c] >= '0' && s_random[r][c] <= '9' ? s_random[r][c] - '0' : 0;
-      s_random[r][c] = '0' + (old + 1 + rand() % 9) % 10;
-    }
-  }
+// Whether a cell holds a random digit (as opposed to the time or a piece of information).
+static bool random_cell(int r) {
+  return r != TIME_ROW && !phone_lost_row(r) && row_kind(r) == ROW_RANDOM;
 }
 
 static int steps_today(void) {
@@ -231,17 +238,14 @@ static void build_row(char *row, int r, const struct tm *t) {
     case ROW_BLANK:
       memset(row, ' ', COLS);
       return;
-    default:
-      memcpy(row, s_random[r], COLS);
+    default:   // random digits: they change only when their ring spins, so keep what is there
+      memcpy(row, s_cur[r], COLS);
       return;
   }
   put(row, text);
 }
 
 // --------------------------------------------------------------- animation --
-
-// Each cell rolls on its own clock: a cell is rolling while s_old differs from s_cur, from
-// s_start for ROLL_MS. That way an update to one cell never disturbs the others mid-roll.
 
 static int32_t now_ms(void) {
   time_t seconds;
@@ -250,32 +254,53 @@ static int32_t now_ms(void) {
   return (int32_t)(seconds - s_epoch) * 1000 + ms;
 }
 
-// How far a cell has rolled, 0..1000, eased so it slows into place.
-static int roll_progress(int r, int c, int32_t now) {
-  if (s_old[r][c] == s_cur[r][c]) return 1000;
-  int p = (now - s_start[r][c]) * 1000 / ROLL_MS;
+// Even columns turn downwards, odd columns upwards.
+static bool turns_down(int c) {
+  return c % 2 == 0;
+}
+
+// How far a ring has turned, 0..1000, eased so it slows into place.
+static int spin_progress(const Ring *ring, int32_t now) {
+  int p = (now - ring->start) * 1000 / ring->duration;
   if (p <= 0) return 0;
   if (p >= 1000) return 1000;
   return 1000 - (1000 - p) * (1000 - p) / 1000;
 }
 
-// Redraws while anything is rolling, and brings each cell to rest when its roll is over.
+// Redraws while anything is spinning, and brings each ring to rest when its turn is over.
 static void frame_tick(void *context) {
   s_frame_timer = NULL;
   int32_t now = now_ms();
-  bool rolling = false;
-  for (int r = 0; r < ROWS; r++) {
-    for (int c = 0; c < COLS; c++) {
-      if (s_old[r][c] == s_cur[r][c]) continue;
-      if (now - s_start[r][c] >= ROLL_MS) s_old[r][c] = s_cur[r][c];
-      else rolling = true;
-    }
+  bool spinning = false;
+  for (int c = 0; c < COLS; c++) {
+    Ring *ring = &s_rings[c];
+    if (!ring->spinning) continue;
+    if (now - ring->start >= ring->duration) ring->spinning = false;
+    else spinning = true;
   }
   if (s_canvas) layer_mark_dirty(s_canvas);
-  if (rolling) s_frame_timer = app_timer_register(FRAME_MS, frame_tick, NULL);
+  if (spinning) s_frame_timer = app_timer_register(FRAME_MS, frame_tick, NULL);
 }
 
-// Works out what every cell should show now and rolls the ones that changed.
+// Sets ring c spinning from what it shows now to `next`, passing `filler` random glyphs on the way.
+static void spin(int c, const char *next, int filler, int32_t start, int duration) {
+  Ring *ring = &s_rings[c];
+  char from[ROWS];
+  for (int r = 0; r < ROWS; r++) from[r] = s_cur[r][c];   // a ring caught mid-turn restarts from its target
+  // Top to bottom the strip is what comes into view first ... last. Turning downwards the new
+  // glyphs arrive from above, so they sit at the top; turning upwards they sit at the bottom.
+  const char *first = turns_down(c) ? next : from, *last = turns_down(c) ? from : next;
+  int n = 0;
+  for (int r = 0; r < ROWS; r++) ring->strip[n++] = first[r];
+  for (int i = 0; i < filler; i++) ring->strip[n++] = '0' + rand() % 10;
+  for (int r = 0; r < ROWS; r++) ring->strip[n++] = last[r];
+  ring->len = n;
+  ring->start = start;
+  ring->duration = duration;
+  ring->spinning = true;
+}
+
+// Works out what every cell should show now and spins the rings where something changed.
 static void refresh(bool launch) {
   time_t t_now = time(NULL);
   struct tm *t = localtime(&t_now);
@@ -283,19 +308,23 @@ static void refresh(bool launch) {
   for (int r = 0; r < ROWS; r++) build_row(next[r], r, t);
 
   int32_t now = now_ms();
-  bool changed = false;
-  for (int r = 0; r < ROWS; r++) {
-    for (int c = 0; c < COLS; c++) {
-      if (next[r][c] == s_cur[r][c]) continue;   // including cells still rolling towards it
-      changed = true;
-      s_old[r][c] = s_cur[r][c];                 // a cell caught mid-roll restarts from its target
-      s_cur[r][c] = next[r][c];
-      s_start[r][c] = now + c * STAGGER_COL_MS + (launch ? r * STAGGER_ROW_MS : 0);
-      if (!s_settings.animate) s_old[r][c] = s_cur[r][c];
+  int turning = 0;
+  for (int c = 0; c < COLS; c++) {
+    bool changed = launch;
+    for (int r = 0; r < ROWS; r++) changed |= next[r][c] != s_cur[r][c];
+    if (!changed) continue;
+    // a ring that turns brings fresh random digits round with it
+    char column[ROWS];
+    for (int r = 0; r < ROWS; r++) column[r] = random_cell(r) ? '0' + rand() % 10 : next[r][c];
+    if (s_settings.animate) {
+      if (launch) spin(c, column, 2 + (c * 3 + 1) % (MAX_FILLER - 1), now + c * STAGGER_MS, LAUNCH_SPIN_MS + c * LAUNCH_EXTRA_MS);
+      else spin(c, column, 0, now + turning * STAGGER_MS, SPIN_MS);
     }
+    for (int r = 0; r < ROWS; r++) s_cur[r][c] = column[r];
+    turning++;
   }
   layer_mark_dirty(s_canvas);
-  if (changed && s_settings.animate && !s_frame_timer) {
+  if (turning && s_settings.animate && !s_frame_timer) {
     s_frame_timer = app_timer_register(FRAME_MS, frame_tick, NULL);
   }
 }
@@ -338,6 +367,20 @@ static bool battery_cell(int kind, int c) {
   return kind == ROW_BATTERY || (kind == ROW_BATTERY_TEMP && c < 2);
 }
 
+// The colour of a glyph while it is in row r of column c.
+static GColor cell_ink(int r, int c, GColor accent) {
+  if (r == TIME_ROW) {
+    return s_settings.style == STYLE_BAR ? PBL_IF_COLOR_ELSE(on_accent(accent), GColorBlack) : GColorWhite;
+  }
+  if (phone_lost_row(r)) return PBL_IF_COLOR_ELSE(GColorSunsetOrange, GColorWhite);
+  if (r == 0 || r == ROWS - 1) return PBL_IF_COLOR_ELSE(GColorDarkGray, GColorWhite);
+  // battery digits are green, or red once the charge is low
+  if (battery_cell(row_kind(r), c)) {
+    return PBL_IF_COLOR_ELSE(s_battery.charge_percent > BATTERY_LOW ? GColorGreen : GColorRed, GColorWhite);
+  }
+  return GColorWhite;
+}
+
 static void canvas_update(Layer *layer, GContext *ctx) {
   // Lay out within whatever Timeline Quick View leaves visible.
   GRect b = layer_get_unobstructed_bounds(layer);
@@ -350,63 +393,72 @@ static void canvas_update(Layer *layer, GContext *ctx) {
   int row_h = PBL_IF_ROUND_ELSE(h * 21 / 100, h * 40 / 168);
   int glyph_w = col_w / 2, glyph_h = row_h * 65 / 100;
   int unit = glyph_w / 3;   // stroke weight
+  int pad = (row_h - glyph_h) / 2;
   int x0 = (w - ((COLS - 1) * col_w + glyph_w) + 1) / 2;
+  int y0 = h / 2 - row_h / 2 - TIME_ROW * row_h;   // top of the top row's band
 
   graphics_context_set_antialiased(ctx, true);
   GColor accent = PBL_IF_COLOR_ELSE((GColor){ .argb = s_settings.accent }, GColorWhite);
   bool bar = s_settings.style == STYLE_BAR, frame = s_settings.style == STYLE_FRAME;
+  int time_top = y0 + TIME_ROW * row_h;
+
+  if (bar) {
+    graphics_context_set_fill_color(ctx, accent);
+    graphics_fill_rect(ctx, GRect(0, time_top, w, row_h), 0, GCornerNone);
+  }
 
   int32_t now = now_ms();
-  for (int r = 0; r < ROWS; r++) {
-    int top = h / 2 - row_h / 2 + (r - TIME_ROW) * row_h;   // the band this row's digits roll within
-    int gy = top + (row_h - glyph_h) / 2;
-    bool outer = r == 0 || r == ROWS - 1;
-
-    GColor ink = GColorWhite;
-    if (r == TIME_ROW && bar) {
-      graphics_context_set_fill_color(ctx, accent);
-      graphics_fill_rect(ctx, GRect(0, top, w, row_h), 0, GCornerNone);
-      ink = PBL_IF_COLOR_ELSE(on_accent(accent), GColorBlack);
-    } else if (phone_lost_row(r)) {
-      ink = PBL_IF_COLOR_ELSE(GColorSunsetOrange, GColorWhite);
-    } else if (outer) {
-      ink = PBL_IF_COLOR_ELSE(GColorDarkGray, GColorWhite);
+  for (int c = 0; c < COLS; c++) {
+    int x = x0 + c * col_w;
+    const Ring *ring = &s_rings[c];
+    // The glyphs in this column, top to bottom, and where the first one's band starts.
+    char resting[ROWS];
+    const char *strip = resting;
+    int len = ROWS, strip_top = y0;
+    if (ring->spinning) {
+      strip = ring->strip;
+      len = ring->len;
+      int travel = (len - ROWS) * row_h;
+      int moved = travel * spin_progress(ring, now) / 1000;
+      // Turning down, the strip starts with its tail in the window and slides down until its
+      // head is; turning up, the reverse.
+      strip_top = turns_down(c) ? y0 - travel + moved : y0 - moved;
+    } else {
+      for (int r = 0; r < ROWS; r++) resting[r] = s_cur[r][c];
     }
-
-    int kind = (r == TIME_ROW || phone_lost_row(r)) ? ROW_RANDOM : row_kind(r);
-    for (int c = 0; c < COLS; c++) {
-      int x = x0 + c * col_w;
-      // battery digits are green, or red once the charge is low
-      GColor cell_ink = battery_cell(kind, c)
-          ? PBL_IF_COLOR_ELSE(s_battery.charge_percent > BATTERY_LOW ? GColorGreen : GColorRed, GColorWhite) : ink;
-      graphics_context_set_fill_color(ctx, cell_ink);
-      int p = roll_progress(r, c, now);
-      if (p >= 1000) {
-        draw_glyph(ctx, s_cur[r][c], x, gy, glyph_w, glyph_h, top, top + row_h);
-      } else {
-        // the old digit drops out of the bottom of the row as the new one comes in from the top
-        int shift = row_h * p / 1000;
-        draw_glyph(ctx, s_old[r][c], x, gy + shift, glyph_w, glyph_h, top, top + row_h);
-        draw_glyph(ctx, s_cur[r][c], x, gy + shift - row_h, glyph_w, glyph_h, top, top + row_h);
+    // A glyph takes the colour of whichever row it is passing through, so draw each row's
+    // band separately, clipped to that band.
+    for (int r = 0; r < ROWS; r++) {
+      int band_top = y0 + r * row_h, band_bot = band_top + row_h;
+      graphics_context_set_fill_color(ctx, cell_ink(r, c, accent));
+      for (int i = 0; i < len; i++) {
+        int gy = strip_top + i * row_h + pad;
+        if (gy >= band_bot || gy + glyph_h <= band_top) continue;
+        draw_glyph(ctx, strip[i], x, gy, glyph_w, glyph_h, band_top, band_bot);
       }
-      if (kind == ROW_DATE && c == 1) draw_slash(ctx, x + glyph_w, gy, col_w - glyph_w, glyph_h, unit, ink);
     }
+  }
 
+  for (int r = 0; r < ROWS; r++) {
+    int top = y0 + r * row_h;
+    if (r != TIME_ROW && !phone_lost_row(r) && row_kind(r) == ROW_DATE) {
+      draw_slash(ctx, x0 + col_w + glyph_w, top + pad, col_w - glyph_w, glyph_h, unit, GColorWhite);
+    }
 #if !defined(PBL_COLOR)
     // No greys in black and white, so the outer rows are dithered instead.
-    if (outer) dim_rows(ctx, b.origin.y + top, b.origin.y + top + row_h);
+    if (r == 0 || r == ROWS - 1) dim_rows(ctx, b.origin.y + top, b.origin.y + top + row_h);
 #endif
+  }
 
-    if (r == TIME_ROW && frame) {
-      int t = row_h >= 50 ? 3 : 2;
-      graphics_context_set_fill_color(ctx, accent);
-      graphics_fill_rect(ctx, GRect(0, top, w, t), 0, GCornerNone);
-      graphics_fill_rect(ctx, GRect(0, top + row_h - t, w, t), 0, GCornerNone);
+  if (frame) {
+    int t = row_h >= 50 ? 3 : 2;
+    graphics_context_set_fill_color(ctx, accent);
+    graphics_fill_rect(ctx, GRect(0, time_top, w, t), 0, GCornerNone);
+    graphics_fill_rect(ctx, GRect(0, time_top + row_h - t, w, t), 0, GCornerNone);
 #if !defined(PBL_ROUND)
-      graphics_fill_rect(ctx, GRect(0, top, t, row_h), 0, GCornerNone);
-      graphics_fill_rect(ctx, GRect(w - t, top, t, row_h), 0, GCornerNone);
+    graphics_fill_rect(ctx, GRect(0, time_top, t, row_h), 0, GCornerNone);
+    graphics_fill_rect(ctx, GRect(w - t, time_top, t, row_h), 0, GCornerNone);
 #endif
-    }
   }
 }
 
@@ -421,12 +473,6 @@ static void request_weather(void) {
 }
 
 static void tick_handler(struct tm *t, TimeUnits changed) {
-  // The first tick can arrive straight after launch, within the minute already on show;
-  // re-rolling then would cut the launch animation short.
-  if (t->tm_min != s_rolled_minute) {
-    s_rolled_minute = t->tm_min;
-    reroll();
-  }
   if (s_temp_stamp && time(NULL) - s_temp_stamp > WEATHER_STALE_SEC) s_temp_stamp = 0;
   // Refresh on the half hour; if an update was missed, keep asking every few minutes.
   bool overdue = time(NULL) - s_temp_stamp > WEATHER_OVERDUE_SEC;
@@ -497,12 +543,8 @@ static void window_load(Window *window) {
   layer_set_update_proc(s_canvas, canvas_update);
   layer_add_child(root, s_canvas);
 
-  // Start from blank reels so everything rolls into place.
+  // Start from blank rings so everything spins into place.
   memset(s_cur, ' ', sizeof(s_cur));
-  memset(s_old, ' ', sizeof(s_old));
-  time_t now = time(NULL);
-  s_rolled_minute = localtime(&now)->tm_min;
-  reroll();
   refresh(true);
 }
 

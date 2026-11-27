@@ -37,7 +37,7 @@ module.exports = [
         ]
       },
       { type: 'color', messageKey: 'ACCENT', label: 'Highlight colour', defaultValue: 'FF0000', sunlight: true, capabilities: ['COLOR'] },
-      { type: 'toggle', messageKey: 'ANIMATE', label: 'Roll digits when they change', defaultValue: true }
+      { type: 'toggle', messageKey: 'ANIMATE', label: 'Spin columns when they change', defaultValue: true }
     ]
   },
   {
