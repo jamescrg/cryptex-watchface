@@ -29,3 +29,7 @@ are random digits. Each column spins like a ring, neighbouring columns in opposi
 The design follows [Slides of Time](https://apps.repebble.com/slides-of-time_555283c7efff0cc8e50000b0)
 by Morris, itself based on the Enigma watchface by Alex Kirov and Neal Patel shown during the
 Pebble Time Kickstarter. The code and glyphs here are written from scratch.
+
+## Licence
+
+MIT; see `LICENSE`.
